@@ -6,6 +6,9 @@ main.js
 # Obsidian plugin runtime data (may contain API keys / local config)
 data.json
 
+# Secrets (the .example template IS committed)
+env.sh
+
 # Python
 py/.venv/
 __pycache__/
