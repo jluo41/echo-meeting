@@ -77,6 +77,14 @@ export OPENAI_API_KEY="sk-..."       # only for provider = OpenAI
 
 Blank `env.sh path` in Settings = `<vault>/env.sh`. You can point it at any file, e.g. one outside the vault.
 
+### Getting the Azure Speech key
+
+1. In the [Azure portal](https://portal.azure.com), create a **Speech** resource (Azure AI services → Speech).
+2. Pick a **region** and a pricing tier: **Free (F0)** or **Standard (S0)**.
+3. Open the resource → **Resource Management → Keys and Endpoint**. Copy **KEY 1** into `AZURE_SPEECH_KEY` and the **Location/Region** (e.g. `eastus`) into `AZURE_SPEECH_REGION`.
+
+A key only works in the region it was created in. The whole-file pass uses Azure **Fast Transcription**, which is not offered in every region — check the fast-transcription column in Azure's [Speech regions table](https://learn.microsoft.com/azure/ai-services/speech-service/regions) before picking one.
+
 ## Set up the Python helpers
 
 ```bash
@@ -104,6 +112,14 @@ These are the points that most often break a fresh install.
 9. **Headphones decide what gets captured.** With **Auto by output** on, headphones switch on EchoCapture and the two-sided live transcript is kept as the final one; on speakers only the mic is used. The saved audio file is the mic side only when EchoCapture is the far-end source.
 10. **Change the folder defaults.** **Note folder** and **Audio folder** default to the author's vault layout; the folders are created if missing.
 11. **Live language detection is English + Chinese only**, and whole-file transcription uses the same two locales. Other languages need a code change in `main.ts`.
+
+---
+
+## What it costs
+
+- **Azure Speech** is billed per audio hour, with separate rates for real-time and fast transcription; see the [pricing page](https://azure.microsoft.com/pricing/details/speech/). The Free (F0) tier includes 5 audio hours of real-time transcription per month.
+- **A realtime meeting is transcribed more than once.** The mic is streamed live; with EchoCapture on, the far end is a second live stream; and the whole-file pass on stop is billed again when it runs. A one-hour headphone call is roughly two hours of real-time audio. **Batch** mode sends the audio once.
+- **Claude** runs on your Claude Code login, so there is no per-call bill, but it counts against your plan's usage limits: three calls per meeting, each reading the full transcript, on the **Summary model**.
 
 ---
 
@@ -165,6 +181,29 @@ Both need `AZURE_SPEECH_KEY` and `AZURE_SPEECH_REGION` in the env file.
 ---
 
 ## Usage
+
+The panel:
+
+```
+🎙️ Echo Meeting
+🔴 Recording  12:34
+[ ⏹ Stop ]
+
+This session
+  Mode        realtime (live)
+  Transcribe  azure-direct  ·  local
+  Summary     opus  ·  OAuth Claude
+  Note →      1-EVENT-SPACE/Meeting/
+  Audio →     _WorkSpace/AssetStore/Recordings/
+
+Live transcript
+  [0:05] 🎙️ S1 Thanks for joining…
+  [0:09] 🔊 S1 Happy to be here…
+
+▶ open meeting note
+```
+
+In the **Transcribe** row, `local` means Azure Speech (direct) — the name is left over from an earlier design.
 
 1. Open the **Echo Meeting** panel (ribbon mic icon).
 2. Set your capture + transcription (above).
