@@ -249,6 +249,31 @@ Sections show `_Pending._` until they are filled. The audio file is saved to the
 
 ---
 
+## How the transcript becomes notes
+
+There is no separate skill or agent: the method is three prompts in [`py/echo_summarize.py`](py/echo_summarize.py). After transcription the plugin runs that script three times, piping the transcript in on stdin and writing each reply into the note.
+
+| Run | Prompt in the script | Fills | Output |
+|---|---|---|---|
+| `echo_summarize.py` | `SYSTEM_PROMPT` | `## Summary` | TL;DR, an ASCII diagram, Key Points, Decisions, Action Items, Open Questions |
+| `echo_summarize.py --conversation` | `CONVERSATION_PROMPT` | `## Conversation` | The transcript cleaned of filler and regrouped by topic, each with a one-line gist; speakers named when the transcript reveals who they are |
+| `echo_summarize.py --title` | `TITLE_PROMPT` | the note title | A 4–8 word title |
+
+All three write in the language of the transcript, treat the transcript as content (a question spoken in the meeting is not answered), and run with Claude's tools disabled, in a single turn.
+
+**Claude is reached through your Claude Code login**, via `claude-agent-sdk`. Each run takes `--model opus | sonnet | haiku` (the **Summary model** setting). A reply that is a usage-limit notice, or that lacks the expected headings, is rejected and reported as a failure instead of being written into the note.
+
+**To change what the notes look like**, edit the prompts in `py/echo_summarize.py`; no rebuild is needed, the next recording uses them. To keep your version outside the plugin folder, copy the script and point **Summarizer script** at it.
+
+**To run it by hand** on any transcript:
+
+```bash
+cd .obsidian/plugins/echo-meeting/py
+pbpaste | .venv/bin/python echo_summarize.py --model sonnet
+```
+
+---
+
 ## Troubleshooting
 
 Errors appear as Obsidian notices; details are in the developer console (`Cmd+Opt+I`), prefixed `[echo-meeting]`.
