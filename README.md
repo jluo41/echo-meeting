@@ -105,7 +105,7 @@ These are the points that most often break a fresh install.
 2. **Set `AZURE_SPEECH_REGION`.** It defaults to `eastus`. A key from another region fails with a 401 that looks like a bad key.
 3. **Keep the env file out of git and out of sync.** If the vault is a git repo or is synced (iCloud, Obsidian Sync, LiveSync), ignore/exclude `env.sh`, or keep it outside the vault and set **env.sh path**.
 4. **Log in to Claude Code first.** Summaries fail with "empty response from claude_sdk" if `claude` is not installed or not logged in. The Anthropic API-key path in `py/llm_engine` is not wired into the plugin.
-5. **Each meeting makes three Claude calls** (summary, conversation, title) on the **Summary model**, `opus` by default. Set it to `sonnet` or `haiku` if you hit usage limits.
+5. **Each meeting makes three Claude calls.** Summary and conversation run on the **Summary model**, `opus` by default; the title always runs on `haiku`. Set the model to `sonnet` or `haiku` if you hit usage limits.
 6. **Install ffmpeg where the plugin can find it.** Obsidian does not inherit your shell `PATH`. The plugin looks in `/opt/homebrew/bin` and `/usr/local/bin`; anywhere else, set **ffmpeg path**.
 7. **Give absolute paths on each machine.** `data.json` is per-vault and stores **Python path**, **EchoCapture path** and **env.sh path** as absolute paths. Copying a vault or moving a folder leaves them pointing at nothing, and EchoCapture then fails silently.
 8. **Grant permissions on first run.** macOS asks for microphone access for Obsidian, and audio-recording access for EchoCapture. If you dismissed a prompt, fix it in System Settings → Privacy & Security.
@@ -119,7 +119,7 @@ These are the points that most often break a fresh install.
 
 - **Azure Speech** is billed per audio hour, with separate rates for real-time and fast transcription; see the [pricing page](https://azure.microsoft.com/pricing/details/speech/). The Free (F0) tier includes 5 audio hours of real-time transcription per month.
 - **A realtime meeting is transcribed more than once.** The mic is streamed live; with EchoCapture on, the far end is a second live stream; and the whole-file pass on stop is billed again when it runs. A one-hour headphone call is roughly two hours of real-time audio. **Batch** mode sends the audio once.
-- **Claude** runs on your Claude Code login, so there is no per-call bill, but it counts against your plan's usage limits: three calls per meeting, each reading the full transcript, on the **Summary model**.
+- **Claude** runs on your Claude Code login, so there is no per-call bill, but it counts against your plan's usage limits: three calls per meeting, each reading the full transcript — two on the **Summary model**, the title on `haiku`.
 
 ---
 
@@ -261,7 +261,7 @@ There is no separate skill or agent: the method is three prompts in [`py/echo_su
 
 All three write in the language of the transcript, treat the transcript as content (a question spoken in the meeting is not answered), and run with Claude's tools disabled, in a single turn.
 
-**Claude is reached through your Claude Code login**, via `claude-agent-sdk`. Each run takes `--model opus | sonnet | haiku` (the **Summary model** setting). A reply that is a usage-limit notice, or that lacks the expected headings, is rejected and reported as a failure instead of being written into the note.
+**Claude is reached through your Claude Code login**, via `claude-agent-sdk`. Each run takes `--model opus | sonnet | haiku`: the **Summary model** setting for the summary and conversation, `haiku` for the title. A reply that is a usage-limit notice, or that lacks the expected headings, is rejected and reported as a failure instead of being written into the note.
 
 **To change what the notes look like**, edit the prompts in `py/echo_summarize.py`; no rebuild is needed, the next recording uses them. To keep your version outside the plugin folder, copy the script and point **Summarizer script** at it.
 
@@ -271,6 +271,24 @@ All three write in the language of the transcript, treat the transcript as conte
 cd .obsidian/plugins/echo-meeting/py
 pbpaste | .venv/bin/python echo_summarize.py --model sonnet
 ```
+
+### From a Claude session: the `hai-meeting` skill
+
+[`skills/hai-meeting`](skills/hai-meeting/SKILL.md) is a Claude Code skill that does the same writing step without Obsidian. Use it to:
+
+- redo the summary of a note whose summary failed or that you want rewritten;
+- turn a transcript from somewhere else (a file, pasted text) into a note;
+- write a note for a discussion that was never recorded, including the Claude session you are in ("summarize our discussion").
+
+It prints the prompts from `py/echo_summarize.py` and Claude writes the sections in that format, so there is one copy of the prompts and the notes match the plugin's. It needs only `python3`, not the venv. It cannot transcribe audio; that stays with the plugin.
+
+Install it by linking, so it keeps reading the plugin's prompts:
+
+```bash
+ln -s /path/to/YourVault/.obsidian/plugins/echo-meeting/skills/hai-meeting ~/.claude/skills/hai-meeting
+```
+
+Then, in Claude Code: `/hai-meeting <note.md>`, or "summarize our discussion into a meeting note".
 
 ---
 
@@ -337,6 +355,7 @@ manifest.json         Plugin manifest
 styles.css            Panel styles
 py/echo_summarize.py  Transcript → summary / conversation / title
 py/echo_transcribe.py Whole-file STT helper (OpenAI)
+skills/hai-meeting/    Claude Code skill: write the note from a Claude session
 py/llm_engine/        Vendored LLM transport (Claude SDK is the one in use)
 py/requirements.txt   Python deps
 env.sh.example        Secrets template
