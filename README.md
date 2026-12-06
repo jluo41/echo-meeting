@@ -2,7 +2,7 @@
 
 An Obsidian plugin that records meetings straight into your vault, **transcribes** them, and files a clean markdown note (audio + transcript + AI summary) into your meeting space. Local-first, macOS.
 
-> Manual/automatic capture, batch + live transcription, and AI summaries work today (`v0.1.0`). A live "copilot" that organizes notes *during* the meeting is planned.
+> Manual capture, batch + live transcription, speaker diarization, and AI summaries work today (`v0.1.0`). A live "copilot" that organizes notes *during* the meeting is planned.
 
 ---
 
@@ -12,8 +12,8 @@ Echo Meeting is one part of a small **3-component system**:
 
 ```
 🎤 mic ───────────┐
-                   ├──▶  Echo Meeting plugin  ──▶  STT backend  ──▶  🤖 LLM summary  ──▶  📝 vault note
-🔊 far-end audio ──┘        (this repo)          (transcribe)         (llm_engine)
+                   ├──▶  Echo Meeting plugin  ──▶  Azure Speech  ──▶  🤖 Claude  ──▶  📝 vault note
+🔊 far-end audio ──┘        (this repo)           (transcribe)       (summary)
    via EchoCapture  OR  BlackHole
 ```
 
@@ -21,9 +21,11 @@ Echo Meeting is one part of a small **3-component system**:
 2. **Far-end audio capture** — a meeting's *other participants* come out of your speakers, not your mic. You need one of:
    - **[EchoCapture](https://github.com/jluo41/echo-capture)** — a tiny native macOS helper (CoreAudio process tap). No routing tricks. **Recommended.**
    - **BlackHole** — a free virtual audio device (manual routing). See [Option B](#option-b--blackhole-manual-routing).
-3. **STT backend** — transcribes audio. Either **OpenAI** (cloud, easiest) or a **self-hosted Whisper server** (private, supports live streaming).
+3. **Speech-to-text** — **Azure Speech**, called directly from the plugin with your own key (live streaming *and* whole-file). **OpenAI Whisper** is available as a whole-file alternative.
 
-The summary step uses the vendored `py/llm_engine`, which by default calls **OAuth Claude** (via `~/.claude`, $0 under a subscription) — or the Anthropic API with a key.
+After transcription the plugin runs `py/echo_summarize.py`, which calls **Claude through your Claude Code login** (`~/.claude`) and writes three things into the note: a **Summary**, a cleaned **Conversation** organized by topic, and a **title**.
+
+> **Where your data goes.** Meeting audio is sent to Azure Speech (or OpenAI), and the transcript is sent to Anthropic. Nothing goes through a relay server. Do not record meetings whose content is not allowed to leave your machine, and get consent from participants before recording.
 
 ---
 
@@ -31,10 +33,11 @@ The summary step uses the vendored `py/llm_engine`, which by default calls **OAu
 
 - **Obsidian** `1.5.0+` — **desktop only** (macOS).
 - **Node.js** 18+ (to build the plugin).
-- **Python** 3.10+ (for the transcribe/summarize helpers).
-- An **STT backend** (OpenAI key *or* a self-hosted Whisper server).
-- An **LLM** for summaries (OAuth Claude via Claude Code, or an Anthropic API key).
-- For live mode: an **Azure Speech** key (or your own streaming server).
+- **Python** 3.10+ (for the summarize/transcribe helpers).
+- **ffmpeg** (`brew install ffmpeg`) — the recording is transcoded before it is sent to Azure.
+- An **Azure Speech** resource: key **and region**.
+- **Claude Code** installed and logged in (`claude` → `/login`) — summaries use that login.
+- Optional: an **OpenAI API key** if you prefer Whisper for whole-file transcription.
 
 ---
 
@@ -52,9 +55,11 @@ npm run build        # produces main.js
 
 Then in Obsidian: **Settings → Community plugins → enable "Echo Meeting"**. (You may need to toggle *Restricted mode* off and reload.)
 
+`main.js` is not committed. After every `git pull`, run `npm run build` again and reload the plugin, or you will keep running the old build.
+
 ## Set up secrets (`env.sh`)
 
-The plugin sources a shell file for API keys — they are **never** stored in `data.json`.
+Keys live in a shell file — they are **never** stored in `data.json`.
 
 ```bash
 cp env.sh.example /path/to/YourVault/env.sh   # default location
@@ -64,12 +69,12 @@ chmod 600 /path/to/YourVault/env.sh
 Edit it and fill in what you use:
 
 ```bash
-export OPENAI_API_KEY="sk-..."      # for OpenAI STT (batch)
-export AZURE_SPEECH_KEY="..."       # for live/realtime mode
-# export ANTHROPIC_API_KEY="..."    # only if not using OAuth Claude
+export AZURE_SPEECH_KEY="..."        # required (live + whole-file)
+export AZURE_SPEECH_REGION="eastus"  # must match your Azure resource
+export OPENAI_API_KEY="sk-..."       # only for provider = OpenAI
 ```
 
-Blank `env.sh path` in Settings = `<vault>/env.sh`.
+Blank `env.sh path` in Settings = `<vault>/env.sh`. You can point it at any file, e.g. one outside the vault.
 
 ## Set up the Python helpers
 
@@ -79,7 +84,25 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-The plugin auto-detects `py/.venv/bin/python`; override in Settings if needed.
+The plugin uses `py/.venv/bin/python` unless you set **Python path** in Settings.
+
+---
+
+## Things to watch when setting up
+
+These are the points that most often break a fresh install.
+
+1. **Write the env file as plain `export KEY="value"` lines.** The plugin parses the file itself for the Azure key; it does not run it. Variable expansion, `$(...)` and lines without `export` are ignored.
+2. **Set `AZURE_SPEECH_REGION`.** It defaults to `eastus`. A key from another region fails with a 401 that looks like a bad key.
+3. **Keep the env file out of git and out of sync.** If the vault is a git repo or is synced (iCloud, Obsidian Sync, LiveSync), ignore/exclude `env.sh`, or keep it outside the vault and set **env.sh path**.
+4. **Log in to Claude Code first.** Summaries fail with "empty response from claude_sdk" if `claude` is not installed or not logged in. The Anthropic API-key path in `py/llm_engine` is not wired into the plugin.
+5. **Each meeting makes three Claude calls** (summary, conversation, title) on the **Summary model**, `opus` by default. Set it to `sonnet` or `haiku` if you hit usage limits.
+6. **Install ffmpeg where the plugin can find it.** Obsidian does not inherit your shell `PATH`. The plugin looks in `/opt/homebrew/bin` and `/usr/local/bin`; anywhere else, set **ffmpeg path**.
+7. **Give absolute paths on each machine.** `data.json` is per-vault and stores **Python path**, **EchoCapture path** and **env.sh path** as absolute paths. Copying a vault or moving a folder leaves them pointing at nothing, and EchoCapture then fails silently.
+8. **Grant permissions on first run.** macOS asks for microphone access for Obsidian, and audio-recording access for EchoCapture. If you dismissed a prompt, fix it in System Settings → Privacy & Security.
+9. **Headphones decide what gets captured.** With **Auto by output** on, headphones switch on EchoCapture and the two-sided live transcript is kept as the final one; on speakers only the mic is used. The saved audio file is the mic side only when EchoCapture is the far-end source.
+10. **Change the folder defaults.** **Note folder** and **Audio folder** default to the author's vault layout; the folders are created if missing.
+11. **Live language detection is English + Chinese only**, and whole-file transcription uses the same two locales. Other languages need a code change in `main.ts`.
 
 ---
 
@@ -98,10 +121,11 @@ cargo build --release
 ```
 
 Then in **Settings → Echo Meeting**:
-- **System via WebSocket** → on (auto-spawns the helper)
+- **System audio via EchoCapture** → on
+- **Auto-start EchoCapture** → on (the plugin launches and kills the helper)
 - **EchoCapture path** → blank uses `~/Desktop/EchoCapture/EchoCapture.app/...` (or point to your build)
 
-First run triggers a macOS **audio-recording permission** prompt — allow it.
+EchoCapture is used in **realtime** mode only. The far end is transcribed as a second speaker (🔊).
 
 ### Option B — BlackHole (manual routing)
 
@@ -115,42 +139,41 @@ Keep your meeting app's (Zoom/Teams) mic = your **normal mic** so you don't echo
 
 ---
 
-## Transcription backend
+## Transcription
 
-### Option A — OpenAI (easiest)
+### Azure Speech (default)
 
-In **Settings → Echo Meeting**:
-- **STT provider** → `openai`
+- **Live** (Mode = `realtime`, Realtime model = `azure-direct`): the Azure Speech SDK streams from the plugin, with word-by-word partials, English/Chinese auto-switching and optional speaker diarization.
+- **Whole file** (Whole-file provider = `Azure Speech (direct)`): on stop, the recording is transcoded with ffmpeg and sent to Azure Fast Transcription, with diarization (up to 6 speakers).
+
+Both need `AZURE_SPEECH_KEY` and `AZURE_SPEECH_REGION` in the env file.
+
+### OpenAI (whole file only)
+
+- **Whole-file provider** → `OpenAI (cloud)`
 - **OpenAI model** → `whisper-1`
-- Ensure `OPENAI_API_KEY` is in `env.sh`.
+- `OPENAI_API_KEY` in the env file.
 
-Works for **batch** mode out of the box. (Live streaming needs a server — see below.)
+### Legacy relay endpoints
 
-### Option B — self-hosted Whisper server
-
-For privacy, best quality (large-v3), and **live streaming**. The defaults point at the author's server (`stt.jjluo.com`) which you can't use — run your own and set:
-- **STT provider** → `local`
-- **Batch endpoint** (`sttUrl`) → `https://<your-server>/v1/audio/transcriptions`
-- **Stream endpoint** (`sttStreamUrl`) → `wss://<your-server>/v1/audio/stream`
-
-The server should expose an OpenAI-compatible batch endpoint plus a WebSocket streaming endpoint (first frame = `{"model": "..."}`, emits partials + `is_final` on VAD silence). Models used by the author: `whisper-1`/large-v3 (batch), `whisper-large-v3-turbo` / `azure` (stream).
-
-> **Note:** without your own streaming server, **live mode is unavailable** — but batch (OpenAI) gives you a full transcript + summary after you stop.
+**Batch endpoint (legacy)** and **Realtime endpoint (legacy)** are from an earlier self-hosted Whisper design. They are blank by default; the realtime one is only used when **Realtime model** is not `azure-direct`. Leave them blank unless you run your own streaming server.
 
 ---
 
 ## Usage
 
 1. Open the **Echo Meeting** panel (ribbon mic icon).
-2. Set your capture + backend (above).
-3. Press **record**. In **live** mode, transcript fills the note as you talk; in **batch** mode, you get the full transcript on stop.
-4. **Stop** → Echo (optionally) re-transcribes the full file at best quality → generates **one AI summary** → writes the note + embeds the audio.
+2. Set your capture + transcription (above).
+3. Press **record**. In **realtime** mode the note is created at once and the transcript fills in as you talk; in **batch** mode you get the transcript on stop.
+4. **Stop** → Echo re-transcribes the full file (when needed) → writes **Summary** and **Conversation** → renames the note from its content → embeds the audio.
+
+If the live stream dropped mid-meeting, Echo notices that the live transcript ends early and re-transcribes the whole recording.
 
 **Pre-call checklist**
-- [ ] System output → multi-output (BlackHole) *or* EchoCapture enabled
-- [ ] Echo input → your mic; 2nd source → BlackHole (if using Option B)
+- [ ] Headphones on, **System audio via EchoCapture** on — *or* system output → multi-output (BlackHole)
+- [ ] Echo input → your mic
 - [ ] Zoom/Teams mic → your normal mic
-- [ ] `AZURE_SPEECH_KEY` in `env.sh` (for live)
+- [ ] Env file has `AZURE_SPEECH_KEY` + `AZURE_SPEECH_REGION`
 
 ---
 
@@ -158,26 +181,29 @@ The server should expose an OpenAI-compatible batch endpoint plus a WebSocket st
 
 | Setting | Default | Notes |
 |---|---|---|
-| **Mode** | `batch` | `batch` (transcribe on stop) or `realtime` (live streaming) |
-| **Note folder** | `1-EVENT-SPACE/Meeting` | Where the markdown note is written |
-| **Audio folder** | `_WorkSpace/AssetStore/Recordings` | Where the recording is saved |
-| **File prefix** | `meeting` | Note/audio filename prefix |
-| **STT provider** | `local` | `openai` (cloud) or `local` (your server) |
-| **OpenAI model** | `whisper-1` | provider = openai |
-| **env.sh path** | `<vault>/env.sh` | Sourced for secrets |
-| **Batch STT URL** | `stt.jjluo.com/...` | **change to your server** |
-| **Stream STT URL** | `wss://stt.jjluo.com/...` | **change to your server** |
-| **Stream model** | `whisper-large-v3-turbo` | first WS frame |
+| **Mode** | `batch` | `batch` (transcribe on stop) or `realtime` (live) |
 | **Input device** | system mic | your voice |
-| **System (2nd source)** | — | e.g. BlackHole 2ch |
-| **System via WS** | `false` | use EchoCapture helper |
-| **System WS URL** | `ws://127.0.0.1:9123` | EchoCapture stream |
-| **Auto EchoCapture** | `true` | plugin spawns/kills the helper |
-| **Auto by output** | `true` | pick system source from default output |
-| **Diarize** | `true` | Azure speaker split (S1/S2…) |
-| **Re-transcribe** | `true` | full-file re-transcribe after live |
-| **Auto process** | `true` | batch: transcribe + summarize on stop |
-| **Summary model** | `opus` | Claude model for the summary |
+| **System audio (2nd source)** | none | e.g. BlackHole 2ch, mixed with the mic |
+| **Note folder** | `1-EVENT-SPACE/Meeting` | where the note is written — change this |
+| **Audio folder** | `_WorkSpace/AssetStore/Recordings` | where the recording is saved — change this |
+| **File name prefix** | `meeting` | `YYYY-MM-DD-HHmm-<prefix>` |
+| **Whole-file provider** | Azure Speech (direct) | or OpenAI (cloud) |
+| **OpenAI model** | `whisper-1` | provider = OpenAI |
+| **env.sh path** | `<vault>/env.sh` | file with the keys |
+| **ffmpeg path** | auto-detect | `/opt/homebrew/bin`, `/usr/local/bin` |
+| **Realtime model** | `azure-direct` | other values need a legacy endpoint |
+| **Batch / Realtime endpoint (legacy)** | blank | leave blank |
+| **System audio via EchoCapture** | off | far end as a 2nd speaker (realtime) |
+| **EchoCapture WebSocket** | `ws://127.0.0.1:9123` | where the helper streams |
+| **Auto-start EchoCapture** | on | plugin spawns/kills the helper |
+| **EchoCapture path** | `~/Desktop/EchoCapture/...` | absolute path to the binary |
+| **Auto by output device** | on | headphones → EchoCapture, speakers → mic only |
+| **Speaker diarization** | on | S1/S2… per channel (realtime) |
+| **Re-transcribe after realtime** | on | whole-file pass on stop |
+| **Auto-process after batch recording** | on | transcribe + summarize on stop |
+| **Summary model** | `opus` | `opus` \| `sonnet` \| `haiku` |
+| **Python path** | `<plugin>/py/.venv/bin/python` | absolute path if set |
+| **Summarizer script** | `<plugin>/py/echo_summarize.py` | override to use your own |
 
 ---
 
@@ -194,18 +220,19 @@ Project layout:
 main.ts               Obsidian plugin (TypeScript)
 manifest.json         Plugin manifest
 styles.css            Panel styles
+py/echo_summarize.py  Transcript → summary / conversation / title
 py/echo_transcribe.py Whole-file STT helper (OpenAI)
-py/echo_summarize.py  Transcript → markdown summary
-py/llm_engine/        Vendored LLM transport (Claude SDK / API, Codex OAuth)
+py/llm_engine/        Vendored LLM transport (Claude SDK is the one in use)
 py/requirements.txt   Python deps
 env.sh.example        Secrets template
 ```
 
 ## Status & roadmap
 
-- ✅ Batch transcription (Whisper large-v3, sensevoice, azure) — verified
-- ✅ Azure live streaming (word-by-word, instant finals) — verified
-- ✅ One-shot Claude summary via `llm_engine`
+- ✅ Azure live streaming (word-by-word, diarized, en/zh)
+- ✅ Azure whole-file transcription, direct (no relay server)
+- ✅ Claude summary, topic-organized conversation, auto-title
+- ✅ EchoCapture auto-spawn, headphone detection
 - ❌ **Live copilot** — Claude organizing *during* the meeting and reading *your typed notes* (planned)
 - ❌ VAD auto-start/stop; cross-platform capture
 
