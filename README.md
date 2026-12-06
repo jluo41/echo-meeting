@@ -38,6 +38,7 @@ After transcription the plugin runs `py/echo_summarize.py`, which calls **Claude
 - An **Azure Speech** resource: key **and region**.
 - **Claude Code** installed and logged in (`claude` → `/login`) — summaries use that login.
 - Optional: an **OpenAI API key** if you prefer Whisper for whole-file transcription.
+- Optional: **Rust** and **macOS 14.4+** to build EchoCapture (far-end audio).
 
 ---
 
@@ -117,8 +118,11 @@ A native macOS helper that taps system audio directly (no routing tricks). Echo 
 ```bash
 git clone https://github.com/jluo41/echo-capture.git ~/Desktop/EchoCapture
 cd ~/Desktop/EchoCapture
-cargo build --release
+cargo build --release   # needs Rust; the first build takes a few minutes
+./pack.sh               # wraps the binary into a signed EchoCapture.app
 ```
+
+Needs **macOS 14.4+**. Run `./pack.sh`: the plugin's default path points inside `EchoCapture.app`, and the app bundle carries the entitlement macOS needs to allow the audio tap. A bare `target/release/echo-capture` binary will not be found.
 
 Then in **Settings → Echo Meeting**:
 - **System audio via EchoCapture** → on
@@ -169,11 +173,58 @@ Both need `AZURE_SPEECH_KEY` and `AZURE_SPEECH_REGION` in the env file.
 
 If the live stream dropped mid-meeting, Echo notices that the live transcript ends early and re-transcribes the whole recording.
 
+### Commands
+
+All three are in the command palette, so you can bind hotkeys to them.
+
+| Command | What it does |
+|---|---|
+| **Open meeting panel** | Opens the side panel (same as the ribbon icon) |
+| **Start/stop meeting recording** | Toggles recording without opening the panel |
+| **Transcribe + summarize recording in current note** | Re-runs the pipeline on the audio embedded in the open note — use it after a failed run, or on a note whose recording you added by hand |
+
+### What the note looks like
+
+```markdown
+---
+type: meeting
+created: 2026-01-15T10:00
+tags: [meeting]
+source: echo-meeting
+---
+# Meeting — 2026-01-15 10:00      ← replaced by a generated title
+
+## Recording        the embedded audio file
+## Transcript       timestamped lines: [m:ss] 🎙️ S1 … (you) / 🔊 S1 … (far end)
+## Conversation     cleaned up and grouped by topic, each topic foldable
+## Summary          the AI summary
+```
+
+Sections show `_Pending._` until they are filled. The audio file is saved to the **Audio folder** under the same base name.
+
 **Pre-call checklist**
 - [ ] Headphones on, **System audio via EchoCapture** on — *or* system output → multi-output (BlackHole)
 - [ ] Echo input → your mic
 - [ ] Zoom/Teams mic → your normal mic
 - [ ] Env file has `AZURE_SPEECH_KEY` + `AZURE_SPEECH_REGION`
+
+---
+
+## Troubleshooting
+
+Errors appear as Obsidian notices; details are in the developer console (`Cmd+Opt+I`), prefixed `[echo-meeting]`.
+
+| What you see | Likely cause |
+|---|---|
+| `AZURE_SPEECH_KEY missing in env.sh` | Wrong **env.sh path**, or the line is not in `export KEY="value"` form |
+| `Azure STT 401` | Key and `AZURE_SPEECH_REGION` do not match |
+| `live unavailable (…) — recording; will transcribe on stop` | Live stream failed to start; the recording continues and is transcribed on stop |
+| `transcription failed — ENOENT … .16k.mp3` | ffmpeg not found or could not read the recording — set **ffmpeg path** |
+| `summary failed — empty response from claude_sdk` | Claude Code not installed or not logged in |
+| `summary failed — python exited …` / `ENOENT` | Python venv missing, or **Python path** points nowhere |
+| EchoCapture start notice, or no 🔊 lines | Wrong **EchoCapture path**, `./pack.sh` not run, or audio-recording permission denied |
+| Sections stay `_Pending._` | A step failed; fix it, then run **Transcribe + summarize recording in current note** |
+| Nothing changed after `git pull` | Run `npm run build` and reload the plugin |
 
 ---
 
