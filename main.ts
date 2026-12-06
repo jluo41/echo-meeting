@@ -81,6 +81,8 @@ interface EchoSettings {
 	summaryModel: string;
 	pythonPath: string;
 	scriptPath: string;
+	/** ffmpeg binary for the Azure batch transcode (webm→16k mono mp3); blank = auto-detect. */
+	ffmpegPath: string;
 }
 
 const DEFAULT_SETTINGS: EchoSettings = {
@@ -91,10 +93,10 @@ const DEFAULT_SETTINGS: EchoSettings = {
 	sttProvider: "local",
 	openaiModel: "whisper-1",
 	envPath: "",
-	sttUrl: "https://stt.jjluo.com/v1/audio/transcriptions",
+	sttUrl: "",
 	sttModel: "whisper-1",
-	sttStreamUrl: "wss://stt.jjluo.com/v1/audio/stream",
-	streamModel: "whisper-large-v3-turbo",
+	sttStreamUrl: "",
+	streamModel: "azure-direct",
 	inputDeviceId: "",
 	systemDeviceId: "",
 	systemViaWs: false,
@@ -108,6 +110,7 @@ const DEFAULT_SETTINGS: EchoSettings = {
 	summaryModel: "opus",
 	pythonPath: "",
 	scriptPath: "",
+	ffmpegPath: "",
 };
 
 const AUDIO_EMBED_RE = /!\[\[([^\]]+\.(?:webm|ogg|m4a|wav|mp3))\]\]/i;
@@ -179,6 +182,11 @@ export default class EchoMeetingPlugin extends Plugin {
 	private mixCtx: AudioContext | null = null;
 	private azureCtx: AudioContext | null = null;
 	private azurePush: SpeechSDK.PushAudioInputStream | null = null;
+	// true only while WE are stopping — suppresses auto-reconnect on the
+	// recognizer's EndOfStream/canceled event.
+	private userStopping = false;
+	private azureReconnecting = false;
+	private azureSysReconnecting = false;
 
 	// panel
 	private view: EchoMeetingView | null = null;
@@ -338,6 +346,7 @@ export default class EchoMeetingPlugin extends Plugin {
 				const blob = new Blob(this.chunks, { type: rec.mimeType || "audio/webm" });
 				const mime = rec.mimeType || "audio/webm";
 				this.teardownStream();
+				this.renderStatus(); // clear "REC mm:ss" now, not after transcribe+summarize
 				try {
 					if (this.activeMode === "realtime") await this.finishRealtime(blob, mime);
 					else await this.persistBatch(blob, mime);
@@ -389,6 +398,10 @@ export default class EchoMeetingPlugin extends Plugin {
 
 		this.finals = [];
 		this.partial = "";
+		this.userStopping = false;
+		this.activeUseSystem = false;
+		this.azureReconnecting = false;
+		this.azureSysReconnecting = false;
 
 		try {
 			if (this.settings.streamModel === "azure-direct") {
@@ -480,7 +493,51 @@ export default class EchoMeetingPlugin extends Plugin {
 			audioConfig,
 			base,
 			true,
+			() => void this.reconnectAzureMain(),
 		);
+	}
+
+	/** Re-establish the primary (mic) recognizer after an unexpected Azure drop. */
+	private async reconnectAzureMain() {
+		if (this.userStopping || this.azureReconnecting) return;
+		this.azureReconnecting = true;
+		new Notice("Echo: Azure 掉线，重连中… ↻");
+		this.stopAzure(); // clears azureRecognizer + its audio graph
+		for (let attempt = 1; attempt <= 6 && !this.userStopping; attempt++) {
+			await this.delay(1200 * attempt);
+			if (this.userStopping) break;
+			try {
+				await this.startAzure();
+				new Notice("Echo: Azure 已重连 ✅ (转录继续)");
+				this.azureReconnecting = false;
+				return;
+			} catch (e) {
+				console.error("[echo-meeting] azure reconnect attempt", attempt, e);
+			}
+		}
+		this.azureReconnecting = false;
+		if (!this.userStopping) {
+			new Notice("Echo: Azure 重连失败 — 录音继续，停止后整段重转");
+		}
+	}
+
+	/** Re-establish the system-audio (far-end) recognizer after a drop. */
+	private async reconnectAzureSys() {
+		if (this.userStopping || this.azureSysReconnecting) return;
+		this.azureSysReconnecting = true;
+		this.stopAzureSystem();
+		for (let attempt = 1; attempt <= 6 && !this.userStopping; attempt++) {
+			await this.delay(1200 * attempt);
+			if (this.userStopping) break;
+			try {
+				await this.startAzureSystemWs();
+				this.azureSysReconnecting = false;
+				return;
+			} catch (e) {
+				console.error("[echo-meeting] azure sys reconnect attempt", attempt, e);
+			}
+		}
+		this.azureSysReconnecting = false;
 	}
 
 	/**
@@ -493,9 +550,20 @@ export default class EchoMeetingPlugin extends Plugin {
 		audioConfig: SpeechSDK.AudioConfig,
 		source: string,
 		showPartial: boolean,
+		onCancel?: () => void,
 	): Promise<SpeechSDK.SpeechRecognizer | SpeechSDK.ConversationTranscriber> {
-		const onErr = (msg: string) => {
-			console.error("[echo-meeting] azure canceled:", msg);
+		// Azure drops long streams (network blip, token refresh, F0 throttling).
+		// A canceled with reason=Error means the recognizer is dead — while WE are
+		// not stopping — so let the caller re-establish it instead of going silent.
+		const handleCancel = (reason: SpeechSDK.CancellationReason, msg: string) => {
+			console.error("[echo-meeting] azure canceled:", reason, msg);
+			if (
+				!this.userStopping &&
+				onCancel &&
+				reason === SpeechSDK.CancellationReason.Error
+			) {
+				onCancel();
+			}
 		};
 		if (this.settings.diarize) {
 			const tr = SpeechSDK.ConversationTranscriber.FromConfig(speechConfig, auto, audioConfig);
@@ -510,7 +578,7 @@ export default class EchoMeetingPlugin extends Plugin {
 					this.onAzureFinal(e.result.text, this.spkTag(source, e.result.speakerId));
 				}
 			};
-			tr.canceled = (_s, e) => onErr(e.errorDetails);
+			tr.canceled = (_s, e) => handleCancel(e.reason, e.errorDetails);
 			await new Promise<void>((resolve, reject) => {
 				tr.startTranscribingAsync(() => resolve(), (err) => reject(new Error(String(err))));
 			});
@@ -528,7 +596,7 @@ export default class EchoMeetingPlugin extends Plugin {
 				this.onAzureFinal(e.result.text, source ? `${source} ` : "");
 			}
 		};
-		rec.canceled = (_s, e) => onErr(e.errorDetails);
+		rec.canceled = (_s, e) => handleCancel(e.reason, e.errorDetails);
 		await new Promise<void>((resolve, reject) => {
 			rec.startContinuousRecognitionAsync(
 				() => resolve(),
@@ -679,6 +747,7 @@ export default class EchoMeetingPlugin extends Plugin {
 			audioConfig,
 			"🔊",
 			false,
+			() => void this.reconnectAzureSys(),
 		);
 	}
 
@@ -848,6 +917,8 @@ export default class EchoMeetingPlugin extends Plugin {
 	}
 
 	private async finishRealtime(blob: Blob, mime: string) {
+		// We are stopping on purpose — suppress recognizer auto-reconnect.
+		this.userStopping = true;
 		if (this.azureRecognizer) {
 			// Stop Azure; give trailing `recognized` events a moment to land.
 			this.stopAzure();
@@ -879,11 +950,24 @@ export default class EchoMeetingPlugin extends Plugin {
 		// (🎙️ you + 🔊 them, timestamped). The mic-only batch would LOSE the far
 		// end, so keep the live transcript. Otherwise re-transcribe clean.
 		const haveLive = this.finals.length > 0;
-		const keepLive = this.settings.systemViaWs && haveLive;
-		if (!keepLive && (this.settings.reTranscribe || !haveLive)) {
+		// If the live transcript stops far short of the recording length, the
+		// stream died mid-meeting — the live text is truncated and must NOT be
+		// trusted. Force a full re-transcribe in that case.
+		const recSec = this.startedAt ? Math.round((Date.now() - this.startedAt) / 1000) : 0;
+		const liveSec = this.lastLiveTimestampSec();
+		const truncated =
+			recSec > 90 && recSec - liveSec > 60 && liveSec < recSec * 0.8;
+		const keepLive = this.activeUseSystem && haveLive && !truncated;
+		if (!keepLive && (this.settings.reTranscribe || !haveLive || truncated)) {
 			this.phase = "transcribing";
 			this.updateView();
-			new Notice("Echo: finalizing transcript (large-v3)…");
+			if (truncated) {
+				new Notice(
+					`Echo: 实时转录只到 ${this.fmtDuration(liveSec)} / 录音 ${this.fmtDuration(recSec)} — 整段用 Azure 重转…`,
+				);
+			} else {
+				new Notice("Echo: finalizing transcript (Azure batch)…");
+			}
 			try {
 				const clean = await this.transcribe(blob, this.basename(this.liveAudioPath));
 				if (clean) await this.writeSection(note, "Transcript", clean);
@@ -956,6 +1040,14 @@ export default class EchoMeetingPlugin extends Plugin {
 		} catch (err) {
 			new Notice(`Echo: summary failed — ${this.msg(err)}`);
 		}
+		// Cleaned, topic-organized conversation — its own section, best-effort.
+		try {
+			const convo = this.foldConversation(await this.conversation(text));
+			await this.writeSection(note, "Conversation", convo);
+			new Notice("Echo: conversation ready ✅");
+		} catch (err) {
+			new Notice(`Echo: conversation failed — ${this.msg(err)}`);
+		}
 		// Auto-title the note from the transcript.
 		try {
 			const title = await this.titleOf(text);
@@ -971,33 +1063,115 @@ export default class EchoMeetingPlugin extends Plugin {
 		if (this.settings.sttProvider === "openai") {
 			return this.transcribeOpenAI(blob, filename);
 		}
-		// Use requestUrl (main-process) not fetch — the renderer's fetch is
-		// blocked by CORS since the STT server sends no Access-Control headers.
-		const boundary = `----echo${Math.random().toString(16).slice(2)}`;
-		const enc = new TextEncoder();
-		const pre = enc.encode(
-			`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\n` +
-				`Content-Type: application/octet-stream\r\n\r\n`,
-		);
-		const post = enc.encode(
-			`\r\n--${boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\n` +
-				`${this.settings.sttModel}\r\n--${boundary}--\r\n`,
-		);
-		const audio = new Uint8Array(await blob.arrayBuffer());
-		const body = new Uint8Array(pre.length + audio.length + post.length);
-		body.set(pre, 0);
-		body.set(audio, pre.length);
-		body.set(post, pre.length + audio.length);
+		// "local" now means Azure Fast Transcription, called DIRECTLY with the
+		// env.sh key — no third-party relay server.
+		return this.transcribeAzureBatch(blob, filename);
+	}
 
-		const res = await requestUrl({
-			url: this.settings.sttUrl,
-			method: "POST",
-			contentType: `multipart/form-data; boundary=${boundary}`,
-			body: body.buffer,
-			throw: false,
-		});
-		if (res.status < 200 || res.status >= 300) throw new Error(`STT ${res.status}`);
-		return ((res.json as { text?: string })?.text ?? "").trim();
+	/** Largest [m:ss] timestamp seen in the live transcript, in seconds. */
+	private lastLiveTimestampSec(): number {
+		let max = 0;
+		for (const l of this.finals) {
+			const m = /^\[(\d+):(\d{2})\]/.exec(l);
+			if (m) max = Math.max(max, Number(m[1]) * 60 + Number(m[2]));
+		}
+		return max;
+	}
+
+	/** Locate an ffmpeg binary (GUI-launched Obsidian has a minimal PATH). */
+	private async resolveFfmpeg(): Promise<string> {
+		if (this.settings.ffmpegPath) return this.settings.ffmpegPath;
+		for (const p of ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]) {
+			try {
+				await fsp.access(p);
+				return p;
+			} catch {
+				/* next */
+			}
+		}
+		return "ffmpeg";
+	}
+
+	/** Turn Azure fast-transcription phrases into timestamped, diarized lines. */
+	private formatAzurePhrases(json: {
+		phrases?: Array<{ speaker?: number; offsetMilliseconds?: number; text?: string }>;
+		combinedPhrases?: Array<{ text?: string }>;
+	}): string {
+		const ph = json.phrases ?? [];
+		const lines = ph
+			.filter((p) => (p.text ?? "").trim())
+			.map((p) => {
+				const sec = Math.round((p.offsetMilliseconds ?? 0) / 1000);
+				const spk = p.speaker != null ? `S${p.speaker} ` : "";
+				return `[${this.fmtDuration(sec)}] 🎙️ ${spk}${(p.text ?? "").trim()}`;
+			});
+		if (!lines.length) return (json.combinedPhrases?.[0]?.text ?? "").trim();
+		return (
+			`> [!quote]- Full transcript (Azure batch · ${lines.length} lines)\n` +
+			lines.map((l) => `> ${l}`).join("\n")
+		);
+	}
+
+	/**
+	 * Whole-file transcription via Azure Fast Transcription API, called directly
+	 * with AZURE_SPEECH_KEY/REGION from env.sh. Transcodes the recording to 16k
+	 * mono mp3 first (Azure won't ingest webm/opus).
+	 */
+	private async transcribeAzureBatch(blob: Blob, filename: string): Promise<string> {
+		const env = await this.readEnv();
+		const key = env.AZURE_SPEECH_KEY;
+		const region = env.AZURE_SPEECH_REGION || "eastus";
+		if (!key) throw new Error("AZURE_SPEECH_KEY missing in env.sh");
+
+		const safe = (filename || "audio.webm").replace(/[^\w.\-]/g, "_");
+		const src = pathJoin(tmpdir(), `echo-${Date.now()}-${safe}`);
+		const mp3 = `${src}.16k.mp3`;
+		await fsp.writeFile(src, Buffer.from(await blob.arrayBuffer()));
+		try {
+			const ff = await this.resolveFfmpeg();
+			await this.sh(
+				`${shQuote(ff)} -y -i ${shQuote(src)} -ac 1 -ar 16000 -c:a libmp3lame -q:a 5 ${shQuote(mp3)} -loglevel error`,
+			);
+			const audio = new Uint8Array(await fsp.readFile(mp3));
+
+			const boundary = `----echo${Math.random().toString(16).slice(2)}`;
+			const enc = new TextEncoder();
+			const def = JSON.stringify({
+				locales: ["zh-CN", "en-US"],
+				profanityFilterMode: "None",
+				diarization: { maxSpeakers: 6, enabled: true },
+			});
+			const pre = enc.encode(
+				`--${boundary}\r\nContent-Disposition: form-data; name="audio"; filename="audio.mp3"\r\n` +
+					`Content-Type: audio/mpeg\r\n\r\n`,
+			);
+			const mid = enc.encode(
+				`\r\n--${boundary}\r\nContent-Disposition: form-data; name="definition"\r\n` +
+					`Content-Type: application/json\r\n\r\n${def}\r\n--${boundary}--\r\n`,
+			);
+			const body = new Uint8Array(pre.length + audio.length + mid.length);
+			body.set(pre, 0);
+			body.set(audio, pre.length);
+			body.set(mid, pre.length + audio.length);
+
+			const res = await requestUrl({
+				url: `https://${region}.api.cognitive.microsoft.com/speechtotext/transcriptions:transcribe?api-version=2024-11-15`,
+				method: "POST",
+				contentType: `multipart/form-data; boundary=${boundary}`,
+				headers: { "Ocp-Apim-Subscription-Key": key },
+				body: body.buffer,
+				throw: false,
+			});
+			if (res.status < 200 || res.status >= 300) {
+				throw new Error(`Azure STT ${res.status}: ${String(res.text).slice(0, 200)}`);
+			}
+			return this.formatAzurePhrases(
+				res.json as Parameters<EchoMeetingPlugin["formatAzurePhrases"]>[0],
+			);
+		} finally {
+			await fsp.unlink(src).catch(() => undefined);
+			await fsp.unlink(mp3).catch(() => undefined);
+		}
 	}
 
 	/** OpenAI batch: write blob to a temp file, run echo_transcribe.py with the
@@ -1070,6 +1244,44 @@ export default class EchoMeetingPlugin extends Plugin {
 		return this.runSummarizer(transcript, ["--model", this.settings.summaryModel]);
 	}
 
+	/** Cleaned, topic-organized conversation (emoji-rich, per-topic Gist). */
+	private conversation(transcript: string): Promise<string> {
+		return this.runSummarizer(transcript, ["--conversation", "--model", this.settings.summaryModel]);
+	}
+
+	/** Deterministically collapse each topic's dialogue into a foldable callout,
+	 *  keeping the `### ` heading + `> 💡 Gist` line visible as the skim layer.
+	 *  Done in code (not the prompt) so a single missing `>` can't break a callout.
+	 *  Idempotent: if the model already emitted the callouts, returns input as-is. */
+	private foldConversation(body: string): string {
+		if (!body || body.includes("[!quote]- 💬")) return body;
+		const lines = body.split("\n");
+		const out: string[] = [];
+		let i = 0;
+		// Preamble (banner etc.) up to the first topic heading.
+		while (i < lines.length && !lines[i].startsWith("### ")) out.push(lines[i++]);
+		const flush = (buf: string[]) => {
+			while (buf.length && buf[0].trim() === "") buf.shift();
+			while (buf.length && buf[buf.length - 1].trim() === "") buf.pop();
+			if (!buf.length) return;
+			out.push("> [!quote]- 💬 Full exchange");
+			for (const l of buf) out.push(l.trim() === "" ? ">" : `> ${l}`);
+			out.push("");
+		};
+		while (i < lines.length) {
+			if (!lines[i].startsWith("### ")) { i++; continue; }
+			out.push(lines[i++]);                                   // topic heading
+			while (i < lines.length && lines[i].trim() === "") i++; // skip blanks
+			while (i < lines.length && lines[i].startsWith(">")) out.push(lines[i++]); // Gist line(s)
+			out.push("");
+			const buf: string[] = [];
+			while (i < lines.length && !lines[i].startsWith("### ") && lines[i].trim() !== "---") buf.push(lines[i++]);
+			flush(buf);
+			if (i < lines.length && lines[i].trim() === "---") i++; // drop separators
+		}
+		return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+	}
+
 	private titleOf(transcript: string): Promise<string> {
 		return this.runSummarizer(transcript, ["--title", "--model", "haiku"]);
 	}
@@ -1136,6 +1348,9 @@ export default class EchoMeetingPlugin extends Plugin {
 			`![[${audioPath}]]`,
 			"",
 			"## Transcript",
+			"_Pending._",
+			"",
+			"## Conversation",
 			"_Pending._",
 			"",
 			"## Summary",
@@ -1467,11 +1682,11 @@ class EchoSettingTab extends PluginSettingTab {
 		containerEl.createEl("h3", { text: "Transcription (STT)" });
 		new Setting(containerEl)
 			.setName("Whole-file provider")
-			.setDesc("OpenAI (cloud, key from env.sh) or your local server (free/private). Realtime WS always uses the local stream endpoint.")
+			.setDesc("Azure = Fast Transcription called directly with AZURE_SPEECH_KEY from env.sh (recommended). OpenAI = cloud Whisper. Realtime uses Azure direct when model = azure-direct.")
 			.addDropdown((d) =>
 				d
 					.addOption("openai", "OpenAI (cloud)")
-					.addOption("local", "Local server (stt.jjluo.com)")
+					.addOption("local", "Azure Speech (direct)")
 					.setValue(s.sttProvider)
 					.onChange(async (v) => {
 						s.sttProvider = v as "openai" | "local";
@@ -1479,11 +1694,12 @@ class EchoSettingTab extends PluginSettingTab {
 					}),
 			);
 		this.text("OpenAI model", "provider=OpenAI. Key read from env.sh, never stored here.", "whisper-1", () => s.openaiModel, (v) => (s.openaiModel = v || "whisper-1"));
-		this.text("env.sh path", "Exports OPENAI_API_KEY. Blank = <vault>/env.sh.", "<vault>/env.sh", () => s.envPath, (v) => (s.envPath = v));
-		this.text("Batch endpoint", "provider=Local. OpenAI-compatible /v1/audio/transcriptions (large-v3).", "https://stt.jjluo.com/v1/audio/transcriptions", () => s.sttUrl, (v) => (s.sttUrl = v));
-		this.text("Batch model", "Model name sent to the batch endpoint.", "whisper-1", () => s.sttModel, (v) => (s.sttModel = v || "whisper-1"));
-		this.text("Realtime endpoint", "WebSocket streaming URL (sends {text,is_final}).", "wss://stt.jjluo.com/v1/audio/stream", () => s.sttStreamUrl, (v) => (s.sttStreamUrl = v));
-		this.text("Realtime model", "Sent as first WS message: azure | whisper-large-v3-turbo | sensevoice.", "whisper-large-v3-turbo", () => s.streamModel, (v) => (s.streamModel = v || "whisper-large-v3-turbo"));
+		this.text("env.sh path", "Exports AZURE_SPEECH_KEY / AZURE_SPEECH_REGION (and OPENAI_API_KEY). Blank = <vault>/env.sh.", "<vault>/env.sh", () => s.envPath, (v) => (s.envPath = v));
+		this.text("ffmpeg path", "Used to transcode recordings for Azure batch. Blank = auto-detect (/opt/homebrew/bin, /usr/local/bin).", "/opt/homebrew/bin/ffmpeg", () => s.ffmpegPath, (v) => (s.ffmpegPath = v));
+		this.text("Batch endpoint (legacy)", "Ignored when provider = Azure Speech. Left blank by default.", "", () => s.sttUrl, (v) => (s.sttUrl = v));
+		this.text("Batch model", "Model name for the OpenAI path.", "whisper-1", () => s.sttModel, (v) => (s.sttModel = v || "whisper-1"));
+		this.text("Realtime endpoint (legacy)", "Only used when Realtime model ≠ azure-direct. Left blank by default.", "", () => s.sttStreamUrl, (v) => (s.sttStreamUrl = v));
+		this.text("Realtime model", "azure-direct = Azure SDK, no relay (recommended). Other values need a Realtime endpoint.", "azure-direct", () => s.streamModel, (v) => (s.streamModel = v || "azure-direct"));
 
 		new Setting(containerEl)
 			.setName("System audio via EchoCapture (real-time, no BlackHole)")
